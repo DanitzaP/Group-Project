@@ -1,7 +1,6 @@
-##STEP 1: data exploration
-
+## STEP 1: data exploration
 # Reading a csv file
-data <- read.csv("NHANES_20212023_merged_filtered 1 kopie.csv")
+data <- read.csv("C:\\Users\\manir\\OneDrive\\Documenten\\Béline\\Master 2\\Sem 1\\Large Scale Data Analysis\\Groepswerk\\NHANES_20212023_merged_filtered 1.csv")
 
 # summary of the data
 summary(data)
@@ -34,41 +33,41 @@ missing_summary %>%
   theme_minimal()
 
 # type of missing data: MCAR (completely at random) or MAR (predictable from
-# other observed variables). Getoetst in STEP 2.
+# other observed variables). Tested in STEP 2.
 
 
-## STEP 2: data pre-processing (20 gekozen features)
+## STEP 2: data pre-processing (20 chosen features)
 
-# ---- 2.1 Features en doelgroep ------------------------------------------
+# ---- 2.1 Features and target group ------------------------------------------
 features <- c("LBXTC","LBDHDD","LBXSTR","LBXSGL","LBXGH","LBXSCR","LBXSBU","LBXSUA",
               "LBXSNASI","LBXSKSI","LBXSCLSI","LBXSC3SI","LBXSCA","LBXSPH","LBXMAGN",
               "LBXHSCRP","LBXSATSI","LBXSASSI","LBXSGTSI","LBXSAPSI")
 
 nieuwe_data <- data %>%
   mutate(
-    # gemiddelde van 3 systolische bloeddrukmetingen
+    # mean from the 3 systolic blood pressure measurements
     SBP_mean = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE),
-    # NaN (alle metingen ontbreken) vervangen door NA
+    # NaN (lacking all measurements) replacing by NaN
     SBP_mean = ifelse(is.nan(SBP_mean), NA, SBP_mean)
   ) %>%
-  # mannen van 20-39 jaar, met bekende SBP
+  # men aged 20-39, with a known SBP
   filter(RIAGENDR == 1, RIDAGEYR >= 20, RIDAGEYR <= 39, !is.na(SBP_mean)) %>%
-  # leeftijd blijft erin als covariaat (geen biomarker)
+  # age stays as a covatiate (no biomarker)
   select(SEQN, SBP_mean, RIDAGEYR, all_of(features))
 
-nrow(nieuwe_data)   # aantal mannen 20-39 jaar met SBP
+nrow(nieuwe_data)   # amount of men aged 20-39 with SBP
 
 
-# ---- 2.2 Missing values: filter op max 50% ------------------------------
+# ---- 2.2 Missing values: filter on max 50% ------------------------------
 miss <- sapply(nieuwe_data[features], function(x) mean(is.na(x)) * 100)
 sort(miss, decreasing = TRUE)
 
 features_keep <- names(miss[miss <= 50])
-length(features_keep)   # aantal biomarkers dat overblijft 
+length(features_keep)   # amount of biomarkers that remain 
 
-# rijen zonder enige labwaarde verwijderen (kNN heeft dan niets om op te baseren)
+# rows without any lab value removed (kNN) (kNN has then nothing to base it on)
 bloodmarkers <- features_keep
-sum(rowSums(!is.na(nieuwe_data[bloodmarkers])) == 0)   # aantal te verwijderen rijen
+sum(rowSums(!is.na(nieuwe_data[bloodmarkers])) == 0)   #amount of rows to delete
 
 nieuwe_data_clean <- nieuwe_data %>%
   select(SEQN, SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
@@ -76,22 +75,22 @@ nieuwe_data_clean <- nieuwe_data %>%
 
 nrow(nieuwe_data_clean)   
 
-# ---- 2.3 Outliers: bekijken, niet verwijderen ---------------------------
+# ---- 2.3 Outliers: observing, not deleting ---------------------------
 outlier_table <- sapply(nieuwe_data_clean[features_keep], function(x) {
   Q   <- quantile(x, c(.25, .75), na.rm = TRUE)
   IQR <- Q[2] - Q[1]
   sum(x < Q[1] - 1.5 * IQR | x > Q[2] + 1.5 * IQR, na.rm = TRUE)
 })
 outlier_table
-# Niet verwijderd: extreme waarden kunnen echte biologie zijn.
+# Not deleted: extreme values can be real biology
 boxplot(nieuwe_data_clean[features_keep],
         main = "Boxplots of selected features",
         las = 2,
         col = "lightblue",
         outline = TRUE)
 
-# ---- 2.4 Log-transformatie ---------------------------
-# Vergelijk voor elke kandidaat de ruwe en gelogde verdeling
+# ---- 2.4 Log-transformation ---------------------------
+# Comparison raw and logged distribution for every candidate
 for (feature in features_keep) {
   hist(nieuwe_data_clean[[feature]],
        main = feature,
@@ -165,22 +164,195 @@ nieuwe_data_clean$LBXSASSI <- log(nieuwe_data_clean$LBXSASSI)
 
 
 # ---- 2.5 Normalisation (z-score) --------------------------
-# Alleen de biomarkers; SBP_mean en leeftijd houden hun eigen eenheid
+# Only the biomarkers; SBP_mean and age keep their own unit
 nieuwe_data_clean <- nieuwe_data_clean %>%
   mutate(across(all_of(features_keep), ~ as.numeric(scale(.x))))
 
-# ---- 2.6 kNN-imputatie --------------------------------------------------
+# ---- 2.6 kNN-imputation --------------------------------------------------
 install.packages("VIM")
 library(VIM)
 
-set.seed(123)   # reproduceerbaar
+set.seed(123)   # reproducible 
 knn_imputed_data <- VIM::kNN(
   nieuwe_data_clean,
-  variable = features_keep,                      # alleen biomarkers invullen
-  dist_var = c(features_keep, "RIDAGEYR"),       # afstand: biomarkers + leeftijd
-  # NIET SEQN en NIET SBP_mean
+  variable = features_keep,                      # only fill in the biomarkers
+  dist_var = c(features_keep, "RIDAGEYR"),       # distance: biomarkers + age
+  # NOT SEQN and NOT SBP_mean
   k = 5,
   imp_var = FALSE
 )
 
-colSums(is.na(knn_imputed_data))   # controleer: alle biomarkers 0 NA
+colSums(is.na(knn_imputed_data))   # check: all biomarkers 0 NA
+
+## Part 3 - Multiple testing study 
+# 3.1 - Screening all the biomarkers
+analysis_data <- knn_imputed_data
+features_keep   # controle which biomarkers are present
+
+#3.2 - Univariate linear regression for every biomarker
+results <- lapply(features_keep, function(var){
+  
+  fit <- lm(
+    as.formula(paste("SBP_mean ~", var)),
+    data = analysis_data
+  )
+  
+  coef_table <- summary(fit)$coefficients
+  
+  data.frame(
+    Biomarker = var,
+    Beta = coef_table[2,1],
+    SE = coef_table[2,2],
+    t_value = coef_table[2,3],
+    p_value = coef_table[2,4]
+  )
+})
+
+results_df <- do.call(rbind, results)
+results_df
+
+#3.2 - Multiple testing for all biomarkers
+features_test <- features_keep
+
+results <- data.frame()
+
+for(feature in features_test){
+  formula <- as.formula(
+    paste("SBP_mean ~ RIDAGEYR +", feature)
+  )
+  
+  fit <- lm(formula, data = knn_imputed_data)
+  
+  coef_table <- summary(fit)$coefficients
+  
+  pvalue <- coef_table[feature,"Pr(>|t|)"]
+  beta <- coef_table[feature, "Estimate"]
+  
+  results <- rbind(
+    results,
+    data.frame(
+      Feature = feature,
+      Beta = beta,
+      P_value = pvalue
+    )
+  )
+}
+
+results %>%
+  arrange(P_value)
+
+#3.3 - Multiple testing correction 
+results$FDR <- p.adjust(
+  results$P_value,
+  method = "BH"        #Benjamini-Hochberg method
+)
+
+results %>%
+  arrange(FDR)
+
+#3.4 - Selection significant biomarker
+significant_results <- results %>%
+  filter(FDR < 0.05) %>%
+  arrange(FDR)
+
+significant_results
+
+significant_results <- results %>%
+  filter(FDR < 0.05) %>%
+  arrange(FDR)
+
+significant_results
+
+#3.5 - Visualisation 
+#Volcano plot
+library(ggplot2)
+
+ggplot(results,
+       aes(x = Beta,
+           y = -log10(FDR))) +
+  
+  geom_point(size = 3) +
+  
+  geom_hline(
+    yintercept = -log10(0.05),
+    linetype = "dashed",
+    color = "red"
+  ) +
+  
+  theme_minimal() +
+  
+  labs(
+    title = "Association of cardiometabolic biomarkers with SBP",
+    x = "Regression coefficient (β)",
+    y = "-log10(FDR)"
+  )
+
+#forest plot
+library(ggplot2)
+
+results %>%
+  arrange(Beta) %>%
+  ggplot(aes(x = Beta,
+             y = reorder(Feature, Beta))) +
+  geom_point(size = 3) +
+  theme_minimal() +
+  labs(
+    title = "Effect of biomarkers on SBP",
+    x = "Regression coefficient (β)",
+    y = "Biomarker"
+  )
+
+#forest plot with 95% confidence interval 
+library(dplyr)
+library(ggplot2)
+
+results_ci <- data.frame()
+
+for(feature in features_keep){
+  
+  formula <- as.formula(
+    paste("SBP_mean ~ RIDAGEYR +", feature)
+  )
+  
+  fit <- lm(formula, data = knn_imputed_data)
+  
+  beta <- coef(fit)[feature]
+  
+  ci <- confint(fit)[feature, ]
+  
+  results_ci <- rbind(
+    results_ci,
+    data.frame(
+      Feature = feature,
+      Beta = beta,
+      CI_low = ci[1],
+      CI_high = ci[2]
+    )
+  )
+}
+
+ggplot(results_ci,
+       aes(x = Beta,
+           y = reorder(Feature, Beta))) +
+  
+  geom_point(size = 3) +
+  
+  geom_errorbarh(
+    aes(xmin = CI_low,
+        xmax = CI_high),
+    height = 0.2
+  ) +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  
+  theme_minimal() +
+  
+  labs(
+    title = "Association between biomarkers and SBP",
+    x = "Regression coefficient (β)",
+    y = "Biomarker"
+  )
