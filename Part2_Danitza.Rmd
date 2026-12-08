@@ -1,0 +1,324 @@
+---
+title: "Part 2: Formulate and test your own research question"
+subtitle: "NHANES 2021-2023 - Large Scale Data Analysis group project"
+output:
+  word_document:
+    toc: true
+    fig_width: 7
+    fig_height: 4
+  html_document:
+    toc: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+# install missing packages once
+pkgs <- c("tidyverse", "VIM", "car", "lmtest", "sandwich", "knitr")
+new  <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(new)) install.packages(new)
+
+library(tidyverse)
+library(VIM)        # kNN imputation (as in Preprocessing.R)
+library(car)        # VIF
+library(lmtest)     # Breusch-Pagan, coeftest
+library(sandwich)   # robust standard errors
+library(knitr)
+```
+
+# 1. Research question and hypotheses
+
+**Research question:** Are BMI, alcohol drinking frequency and nicotine exposure (serum cotinine) associated with mean systolic blood pressure (SBP) in adult men, after adjusting for age?
+
+* **Global H0:** $\beta_{BMI} = \beta_{alcohol} = \beta_{cotinine} = 0$, given age.
+* **Global H1:** at least one of these three $\beta$'s differs from 0.
+* **Per variable:** H0: $\beta = 0$ versus H1: $\beta \neq 0$ (two-sided, $\alpha = 0.05$), adjusted for the other variables and age.
+
+The hypothesis is multivariable: one continuous outcome, three explanatory variables and age as adjustment variable. As a secondary question we examine a combined effect: does the BMI-SBP association depend on age (BMI x age interaction)?
+
+# 2. Read the data
+
+Set the path to your own data folder. Use `/` (or `\\`) in R, never a single `\`.
+
+```{r read-data}
+data_dir  <- "C:/Group Project/Group-Project/data"
+data_file <- "NHANES_20212023_merged_filtered 1.csv"   # check the exact name in your folder
+
+data <- read.csv(file.path(data_dir, data_file), fileEncoding = "cp1252")
+dim(data)   # expected: 11933 rows, 486 columns
+```
+
+# 3. Testability check
+
+The alcohol variable in our first draft (`PHQ030`) comes from the fasting questionnaire: it asks whether alcohol was consumed *during the fasting period before the exam*. Let's check how many men answer "yes":
+
+```{r check-phq030}
+men20 <- data %>% filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20)
+table(men20$PHQ030, useNA = "ifany")
+```
+
+Only a handful of men answered "yes", which is too few for a stable estimate. We use the alcohol questionnaire instead: `ALQ121` (how often did you drink in the past 12 months) and `ALQ111` (ever drank).
+
+| Role | Variable | Type |
+|---|---|---|
+| Outcome | `SBP_mean` = mean of `BPXOSY1-3` (mmHg) | continuous |
+| Explanatory | `BMXBMI` body mass index | continuous |
+| Explanatory | `alc_wk` drinking days/week (from `ALQ121`, `ALQ111`) | continuous (derived) |
+| Explanatory | `logcot` = log10 of `LBXCOT` (serum cotinine) | continuous (log) |
+| Adjustment | `RIDAGEYR` age (years) | continuous |
+
+# 4. Feature construction and sample selection
+
+`ALQ121` is coded in categories; we convert them to approximate drinking days per year (codes 77/99 = refused/don't know become `NA`). Never drinkers (`ALQ111 == 2`) skip `ALQ121`, so they are set to 0 days instead of missing. Cotinine is extremely right-skewed, so it is log10-transformed.
+
+```{r construct}
+alc_map <- c(`0` = 0, `1` = 365, `2` = 312, `3` = 182, `4` = 104, `5` = 52,
+             `6` = 30, `7` = 12, `8` = 9, `9` = 4.5, `10` = 1.5)
+
+features <- c("BMXBMI", "alc_wk", "logcot")     # explanatory variables
+# RIDAGEYR = confounder, SBP_mean = outcome
+
+d <- data %>%
+  mutate(
+    SBP_mean = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE),
+    SBP_mean = ifelse(is.nan(SBP_mean), NA, SBP_mean),
+    alc_days = unname(alc_map[as.character(ALQ121)]),
+    alc_days = ifelse(ALQ111 == 2, 0, alc_days),
+    alc_wk   = alc_days / 7,
+    logcot   = log10(LBXCOT)
+  ) %>%
+  filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20, !is.na(SBP_mean)) %>%
+  dplyr::select(SEQN, SBP_mean, RIDAGEYR, all_of(features))
+
+nrow(d)    # men >= 20 y, examined, with a blood pressure measurement (2646)
+```
+
+Skewness before and after log-transformation (decides which variables get logged, as in step 2.4 of `Preprocessing.R`):
+
+```{r skewness}
+skew <- function(x) { x <- x[!is.na(x)]; mean((x - mean(x))^3) / sd(x)^3 }
+
+data.frame(
+  variable = c("BMI", "alcohol days/week", "cotinine (raw)", "cotinine (log10)"),
+  skewness = round(c(skew(d$BMXBMI), skew(d$alc_wk),
+                     skew(10^d$logcot), skew(d$logcot)), 2)
+)
+
+par(mfrow = c(1, 2))
+hist(10^d$logcot, breaks = 50, col = "lightblue", main = "Cotinine (raw)", xlab = "ng/mL")
+hist(d$logcot,    breaks = 50, col = "lightblue", main = "Cotinine (log10)", xlab = "log10(ng/mL)")
+par(mfrow = c(1, 1))
+```
+
+# 5. Missing values
+
+Criterion (as in Part 3): keep features with at most 50% missing values.
+
+```{r missing}
+miss <- sapply(d[features], function(x) mean(is.na(x)) * 100)
+round(sort(miss, decreasing = TRUE), 1)
+
+features_keep <- names(miss[miss <= 50])
+features_keep                                      # all three are kept
+
+# men without any value for the explanatory variables: kNN has nothing to base itself on
+sum(rowSums(!is.na(d[features_keep])) == 0)
+
+d_clean <- d %>% filter(if_any(all_of(features_keep), ~ !is.na(.x)))
+nrow(d_clean)
+```
+
+Missingness is limited (BMI about 1%, cotinine about 8%, alcohol about 11%). For the primary analysis we use **complete cases**; kNN imputation is used as a sensitivity analysis (section 10).
+
+```{r complete-cases}
+cc <- d_clean %>%
+  dplyr::select(SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
+  drop_na()
+nrow(cc)    # complete cases (2152)
+
+# are the excluded men different from the included men?
+excluded <- d_clean %>% filter(!SEQN %in% d_clean$SEQN[complete.cases(d_clean)])
+c(mean_SBP_included = mean(cc$SBP_mean),
+  mean_SBP_excluded = mean(excluded$SBP_mean),
+  mean_age_included = mean(cc$RIDAGEYR),
+  mean_age_excluded = mean(excluded$RIDAGEYR))
+```
+
+Excluded men have a somewhat higher SBP, so the missingness is not strictly MCAR. This is mentioned as a limitation.
+
+# 6. Outliers: observe, do not delete
+
+```{r outliers}
+sapply(d_clean[features_keep], function(x) {
+  Q <- quantile(x, c(.25, .75), na.rm = TRUE); I <- Q[2] - Q[1]
+  sum(x < Q[1] - 1.5 * I | x > Q[2] + 1.5 * I, na.rm = TRUE)
+})
+
+boxplot(d_clean[features_keep], las = 2, col = "lightblue",
+        main = "Boxplots of the explanatory variables")
+```
+
+Extreme values (e.g. BMI 68.9, SBP up to 215 mmHg) are plausible biology and are kept; their influence is checked via Cook's distance (section 8).
+
+# 7. Descriptives
+
+```{r descriptives}
+cc %>%
+  summarise(across(everything(),
+                   list(mean = mean, sd = sd, min = min, median = median, max = max))) %>%
+  pivot_longer(everything(), names_to = c("variable", "stat"), names_sep = "_(?=[^_]+$)") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+  kable()
+
+# crude look at the data: SBP by alcohol and cotinine group
+cc <- cc %>%
+  mutate(alc_grp = cut(alc_wk * 7, c(-1, 0, 12, 104, 366),
+                       labels = c("None", "<=1x/month", "~weekly", ">=2x/week")),
+         cot_grp = cut(10^logcot, c(0, 1, 10, 2000),
+                       labels = c("<1 ng/mL", "1-10 ng/mL", ">10 ng/mL (smoker)")))
+par(mfrow = c(1, 2))
+boxplot(SBP_mean ~ alc_grp, data = cc, col = "lightblue", xlab = "", main = "SBP by alcohol")
+boxplot(SBP_mean ~ cot_grp, data = cc, col = "lightblue", xlab = "", main = "SBP by cotinine")
+par(mfrow = c(1, 1))
+```
+
+# 8. Multiple linear regression
+
+Model: $SBP = \beta_0 + \beta_1 \cdot BMI + \beta_2 \cdot alcohol + \beta_3 \cdot \log_{10}(cotinine) + \beta_4 \cdot age + \varepsilon$
+
+```{r model}
+fit_full <- lm(SBP_mean ~ BMXBMI + alc_wk + logcot + RIDAGEYR, data = cc)
+fit_age  <- lm(SBP_mean ~ RIDAGEYR, data = cc)
+
+summary(fit_full)
+confint(fit_full)
+```
+
+**Global test** (full model versus age-only model; H0: the three $\beta$'s are 0):
+
+```{r global-test}
+anova(fit_age, fit_full)
+c(R2_age_only = summary(fit_age)$r.squared, R2_full = summary(fit_full)$r.squared)
+```
+
+**Robust (HC3) standard errors**, because the residual variance is not constant (see assumptions below):
+
+```{r robust}
+coeftest(fit_full, vcov = vcovHC(fit_full, type = "HC3"))
+```
+
+## Assumptions
+
+```{r assumptions}
+vif(fit_full)        # multicollinearity: all values should be well below 5
+bptest(fit_full)     # Breusch-Pagan: small p = unequal variance
+
+par(mfrow = c(2, 2)); plot(fit_full); par(mfrow = c(1, 1))
+
+cd <- cooks.distance(fit_full)
+c(max_cooks_distance = max(cd), n_above_4_over_n = sum(cd > 4 / nrow(cc)))
+```
+
+Interpretation: VIF is about 1 (no multicollinearity); the Breusch-Pagan test is significant, so robust standard errors are reported; residuals are mildly right-skewed, which is acceptable with more than 2000 observations; no single observation has a large Cook's distance.
+
+Sensitivity: refit without the influential points.
+
+```{r sens-cook}
+fit_nocook <- lm(SBP_mean ~ BMXBMI + alc_wk + logcot + RIDAGEYR,
+                 data = cc[cd <= 4 / nrow(cc), ])
+round(summary(fit_nocook)$coefficients, 4)
+```
+
+# 9. Combined effect: BMI x age
+
+```{r interaction}
+fit_int <- lm(SBP_mean ~ BMXBMI * RIDAGEYR + alc_wk + logcot, data = cc)
+coeftest(fit_int, vcov = vcovHC(fit_int, type = "HC3"))
+
+# BMI slope at age 30, 50 and 70
+V <- vcovHC(fit_int, type = "HC3")
+b <- coef(fit_int)
+slopes <- sapply(c(30, 50, 70), function(a) {
+  est <- b["BMXBMI"] + a * b["BMXBMI:RIDAGEYR"]
+  se  <- sqrt(V["BMXBMI", "BMXBMI"] + a^2 * V["BMXBMI:RIDAGEYR", "BMXBMI:RIDAGEYR"] +
+              2 * a * V["BMXBMI", "BMXBMI:RIDAGEYR"])
+  c(age = a, slope = est, lower = est - 1.96 * se, upper = est + 1.96 * se)
+})
+round(t(slopes), 3)
+```
+
+# 10. Sensitivity: z-score and kNN imputation (as in Preprocessing.R)
+
+```{r knn}
+d_z <- d_clean %>%
+  mutate(across(all_of(features_keep), ~ as.numeric(scale(.x))))
+
+set.seed(123)
+d_knn <- VIM::kNN(d_z,
+                  variable = features_keep,
+                  dist_var = c(features_keep, "RIDAGEYR"),   # NOT SEQN and NOT SBP_mean
+                  k = 5, imp_var = FALSE)
+colSums(is.na(d_knn))                                       # all 0
+
+fit_knn <- lm(SBP_mean ~ BMXBMI + alc_wk + logcot + RIDAGEYR, data = d_knn)
+summary(fit_knn)      # coefficients are per 1 SD of the predictor
+confint(fit_knn)
+anova(lm(SBP_mean ~ RIDAGEYR, data = d_knn), fit_knn)
+```
+
+# 11. Visualisation
+
+**Standardized coefficients** (SD change in SBP per SD change in the predictor):
+
+```{r forest, fig.height = 3}
+zdat <- cc %>% dplyr::select(SBP_mean, BMXBMI, alc_wk, logcot, RIDAGEYR) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.x))))
+zfit <- lm(SBP_mean ~ BMXBMI + alc_wk + logcot + RIDAGEYR, data = zdat)
+
+zres <- data.frame(term = names(coef(zfit))[-1], beta = coef(zfit)[-1], confint(zfit)[-1, ])
+colnames(zres)[3:4] <- c("lo", "hi")
+zres$term <- dplyr::recode(zres$term,
+                           BMXBMI = "BMI",
+                           alc_wk = "Alcohol (days/week)",
+                           logcot = "Cotinine (log10)",
+                           RIDAGEYR = "Age (confounder)")
+ggplot(zres, aes(beta, reorder(term, beta))) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "red") +
+  theme_minimal() +
+  labs(title = "Adjusted associations with mean SBP (men >= 20 y)",
+       x = "Standardized beta (95% CI)", y = NULL)
+```
+
+**Added-variable plots** (association of each predictor with SBP after removing the effect of all other variables):
+
+```{r avplots, fig.width = 9, fig.height = 3.5}
+par(mfrow = c(1, 3))
+avPlot(fit_full, "BMXBMI", main = "BMI")
+avPlot(fit_full, "alc_wk", main = "Alcohol (days/week)")
+avPlot(fit_full, "logcot", main = "Cotinine (log10)")
+par(mfrow = c(1, 1))
+```
+
+# 12. Conclusion
+
+In our run (men >= 20 years, n = 2152 complete cases):
+
+* The three explanatory variables together improve on an age-only model (partial F-test, $p \approx 5 \times 10^{-8}$; $R^2$ goes from 0.059 to 0.075), so we **reject the global null hypothesis**.
+* **Alcohol** (about +0.09 mmHg per extra drinking day per week) and **cotinine** (about +0.68 mmHg per ten-fold higher level) are independently and positively associated with SBP.
+* **BMI** has no significant average association (p about 0.21), but the BMI effect depends on age: positive in younger men, absent around 50 and negative in older men (interaction p < 0.001).
+* **Age** is by far the strongest predictor (about +0.23 mmHg per year). The model explains only about 7.5% of the variance.
+* Robust standard errors and kNN imputation lead to the same conclusions; the BMI result is fragile (it becomes weakly significant when influential points are removed).
+
+**Limitations:** cross-sectional data (association, not causation); no adjustment for blood-pressure medication, diet or physical activity; NHANES survey weights were not used; alcohol is self-reported and converted from categories; complete-case analysis with missingness that is not strictly MCAR.
+
+```{r session-info, echo=FALSE}
+sessionInfo()
+```
