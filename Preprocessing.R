@@ -1,6 +1,6 @@
 ## STEP 1: data exploration
 # Reading a csv file
-data <- read.csv("C:\\Users\\manir\\OneDrive\\Documenten\\Béline\\Master 2\\Sem 1\\Large Scale Data Analysis\\Groepswerk\\NHANES_20212023_merged_filtered 1.csv")
+data <- read.csv("NHANES_20212023_merged_filtered 1 kopie.csv")
 
 # summary of the data
 summary(data)
@@ -53,7 +53,7 @@ nieuwe_data <- data %>%
   # men aged 20-39, with a known SBP
   filter(RIAGENDR == 1, RIDAGEYR >= 20, RIDAGEYR <= 39, !is.na(SBP_mean)) %>%
   # age stays as a covatiate (no biomarker)
-  select(SEQN, SBP_mean, RIDAGEYR, all_of(features))
+  select(SBP_mean, RIDAGEYR, all_of(features))
 
 nrow(nieuwe_data)   # amount of men aged 20-39 with SBP
 
@@ -70,7 +70,7 @@ bloodmarkers <- features_keep
 sum(rowSums(!is.na(nieuwe_data[bloodmarkers])) == 0)   #amount of rows to delete
 
 nieuwe_data_clean <- nieuwe_data %>%
-  select(SEQN, SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
+  select(SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
   filter(if_any(all_of(bloodmarkers), ~ !is.na(.x)))
 
 nrow(nieuwe_data_clean)   
@@ -100,12 +100,12 @@ for (feature in features_keep) {
 }
 # LBXSTR
 ggplot(nieuwe_data_clean,aes(x=LBXSTR))+
-  geom_histogram(bins=100,fill="steelblue",color="lightblue",apha=0.7)+
+  geom_histogram(bins=100,fill="steelblue",color="lightblue",alpha=0.7)+
   labs(title="Histogram of LBXSTR",x= "LBXSTR",y="Frequency")+
   theme_minimal()
 
 ggplot(nieuwe_data_clean,aes(x=log(LBXSTR)))+
-  geom_histogram(bins=100,fill="steelblue",color="lightblue",apha=0.7)+
+  geom_histogram(bins=100,fill="steelblue",color="lightblue",alpha=0.7)+
   labs(title="Histogram of LBXSTR",x= "LBXSTR",y="Frequency")+
   theme_minimal()
 
@@ -183,6 +183,27 @@ knn_imputed_data <- VIM::kNN(
 )
 
 colSums(is.na(knn_imputed_data))   # check: all biomarkers 0 NA
+
+## QC PCA plot 
+pca_data <- knn_imputed_data[,features_keep]
+pca <-prcomp(pca_data,center= TRUE, scale=FALSE)
+summary(pca)
+
+sbp_groep <- cut(knn_imputed_data$SBP_mean,
+                 breaks=c(-Inf,120,130,Inf),
+                 labels=c("<120","120-129",">=130"),
+                 right=FALSE)
+kleuren <- c("lightgreen","lightblue","lightpink")
+var_expl <-summary(pca)$importance[2,]*100 
+plot(pca$x[, 1], pca$x[, 2],
+     pch = 20,
+     col = kleuren[sbp_groep],
+     xlab = paste0("PC1 (", round(var_expl[1], 1), "%)"),
+     ylab = paste0("PC2 (", round(var_expl[2], 1), "%)"),
+     main = "PCA van biomarkers, gekleurd op SBP")
+legend("topright", legend = levels(sbp_groep),
+       col = kleuren, pch = 20, title = "SBP (mmHg)")
+
 
 ## Part 3 - Multiple testing study 
 # 3.1 - Screening all the biomarkers
