@@ -1,6 +1,6 @@
 ## STEP 1: data exploration
 # Reading a csv file
-data <- read.csv("NHANES_20212023_merged_filtered 1 kopie.csv")
+data <- read.csv("NHANES_20212023_merged_filtered 1.csv")
 
 # summary of the data
 summary(data)
@@ -210,28 +210,6 @@ legend("topright", legend = levels(sbp_groep),
 analysis_data <- knn_imputed_data
 features_keep   # controle which biomarkers are present
 
-#3.2 - Univariate linear regression for every biomarker
-results <- lapply(features_keep, function(var){
-  
-  fit <- lm(
-    as.formula(paste("SBP_mean ~", var)),
-    data = analysis_data
-  )
-  
-  coef_table <- summary(fit)$coefficients
-  
-  data.frame(
-    Biomarker = var,
-    Beta = coef_table[2,1],
-    SE = coef_table[2,2],
-    t_value = coef_table[2,3],
-    p_value = coef_table[2,4]
-  )
-})
-
-results_df <- do.call(rbind, results)
-results_df
-
 #3.2 - Multiple testing for all biomarkers
 features_test <- features_keep
 
@@ -272,12 +250,6 @@ results %>%
   arrange(FDR)
 
 #3.4 - Selection significant biomarker
-significant_results <- results %>%
-  filter(FDR < 0.05) %>%
-  arrange(FDR)
-
-significant_results
-
 significant_results <- results %>%
   filter(FDR < 0.05) %>%
   arrange(FDR)
