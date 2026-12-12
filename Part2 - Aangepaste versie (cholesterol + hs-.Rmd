@@ -1,0 +1,307 @@
+---
+title: "Part 2: Formulate and test your own research question"
+subtitle: "Total cholesterol, C-reactive protein and systolic blood pressure - NHANES 2021-2023"
+output:
+  word_document:
+    toc: true
+    fig_width: 7
+    fig_height: 4
+  html_document:
+    toc: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+pkgs <- c("tidyverse", "VIM", "car", "lmtest", "sandwich", "knitr")
+new  <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(new)) install.packages(new)
+
+library(tidyverse)
+library(VIM)        # kNN imputation (as in Preprocessing.R)
+library(car)        # VIF, added-variable plots
+library(lmtest)     # Breusch-Pagan, coeftest
+library(sandwich)   # robust standard errors
+library(knitr)
+```
+
+# 1. Research question and hypotheses
+
+**Research question:** Are total cholesterol (`LBXTC`) and high-sensitivity C-reactive protein (`LBXHSCRP`, a marker of inflammation) associated with mean systolic blood pressure (SBP) in adult men, after adjusting for age?
+
+* **Global H0:** $\beta_{cholesterol} = \beta_{CRP} = 0$, given age.
+* **Global H1:** at least one of these two $\beta$'s differs from 0.
+* **Per variable:** H0: $\beta = 0$ versus H1: $\beta \neq 0$ (two-sided, $\alpha = 0.05$), adjusted for the other variable and age.
+
+The hypothesis is multivariable: one continuous outcome, two explanatory variables and age as adjustment variable. As a secondary question we examine **combined effects**: does the effect of cholesterol depend on the CRP level (cholesterol x CRP), or on age (cholesterol x age)?
+
+# 2. Read the data
+
+Use `/` (or `\\`) in R paths, never a single `\`.
+
+```{r read-data}
+data_dir  <- "C:/Group Project/Group-Project/data"
+data_file <- "NHANES_20212023_merged_filtered 1.csv"   # check the exact name in your folder
+
+data <- read.csv(file.path(data_dir, data_file), fileEncoding = "cp1252")
+dim(data)   # expected: 11933 rows, 486 columns
+```
+
+# 3. Variables and testability check
+
+| Role | Variable | Type |
+|---|---|---|
+| Outcome | `SBP_mean` = mean of `BPXOSY1-3` (mmHg) | continuous |
+| Explanatory | `LBXTC` total cholesterol (mg/dL) | continuous |
+| Explanatory | `logcrp` = log10 of `LBXHSCRP` (mg/L) | continuous (log) |
+| Adjustment | `RIDAGEYR` age (years) | continuous |
+
+Check that the variables exist, how many men have them and how much is missing:
+
+```{r check}
+men20 <- data %>% filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20)
+
+c(n_men_20plus        = nrow(men20),
+  with_SBP            = sum(!is.na(rowMeans(men20[c("BPXOSY1", "BPXOSY2", "BPXOSY3")], na.rm = TRUE))),
+  LBXTC_missing_pct   = round(mean(is.na(men20$LBXTC)) * 100, 1),
+  LBXHSCRP_missing_pct = round(mean(is.na(men20$LBXHSCRP)) * 100, 1))
+
+summary(men20[c("LBXTC", "LBXHSCRP")])
+```
+
+Both variables are available for the large majority of men, so the question is testable.
+
+# 4. Feature construction and sample selection
+
+CRP is extremely right-skewed, so it is log10-transformed (step 2.4 of `Preprocessing.R`); cholesterol is roughly symmetric and is kept on its original scale.
+
+```{r construct}
+features <- c("LBXTC", "logcrp")          # explanatory variables
+# RIDAGEYR = confounder, SBP_mean = outcome
+
+d <- data %>%
+  mutate(
+    SBP_mean = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE),
+    SBP_mean = ifelse(is.nan(SBP_mean), NA, SBP_mean),
+    logcrp   = log10(LBXHSCRP)
+  ) %>%
+  filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20, !is.na(SBP_mean)) %>%
+  dplyr::select(SEQN, SBP_mean, RIDAGEYR, all_of(features))
+
+nrow(d)    # men >= 20 y, examined, with blood pressure (2646)
+sum(data$LBXHSCRP <= 0, na.rm = TRUE)   # must be 0, otherwise log10 gives -Inf
+```
+
+```{r skewness}
+skew <- function(x) { x <- x[!is.na(x)]; mean((x - mean(x))^3) / sd(x)^3 }
+
+data.frame(
+  variable = c("Cholesterol", "CRP (raw)", "CRP (log10)"),
+  skewness = round(c(skew(d$LBXTC), skew(10^d$logcrp), skew(d$logcrp)), 2)
+)
+
+par(mfrow = c(1, 2))
+hist(10^d$logcrp, breaks = 60, col = "lightblue", main = "CRP (raw)",   xlab = "mg/L")
+hist(d$logcrp,    breaks = 60, col = "lightblue", main = "CRP (log10)", xlab = "log10(mg/L)")
+par(mfrow = c(1, 1))
+```
+
+# 5. Missing values
+
+Criterion (as in Part 3): keep features with at most 50% missing values.
+
+```{r missing}
+miss <- sapply(d[features], function(x) mean(is.na(x)) * 100)
+round(sort(miss, decreasing = TRUE), 1)
+
+features_keep <- names(miss[miss <= 50])
+features_keep                                       # both are kept
+
+# men without any value for the explanatory variables: kNN has nothing to base itself on
+sum(rowSums(!is.na(d[features_keep])) == 0)
+
+d_clean <- d %>% filter(if_any(all_of(features_keep), ~ !is.na(.x)))
+nrow(d_clean)
+```
+
+Missingness is limited (about 7-9%). The primary analysis uses **complete cases**; kNN imputation is a sensitivity analysis (section 10).
+
+```{r complete-cases}
+cc <- d_clean %>%
+  dplyr::select(SEQN, SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
+  drop_na()
+nrow(cc)    # complete cases (2418)
+
+excluded <- d %>% filter(!SEQN %in% cc$SEQN)
+c(n_excluded          = nrow(excluded),
+  mean_SBP_included   = mean(cc$SBP_mean),
+  mean_SBP_excluded   = mean(excluded$SBP_mean),
+  mean_age_included   = mean(cc$RIDAGEYR),
+  mean_age_excluded   = mean(excluded$RIDAGEYR))
+```
+
+# 6. Outliers: observe, do not delete
+
+```{r outliers}
+sapply(d_clean[features_keep], function(x) {
+  Q <- quantile(x, c(.25, .75), na.rm = TRUE); I <- Q[2] - Q[1]
+  sum(x < Q[1] - 1.5 * I | x > Q[2] + 1.5 * I, na.rm = TRUE)
+})
+
+par(mfrow = c(1, 2))
+boxplot(d_clean$LBXTC,   col = "lightblue", main = "Total cholesterol (mg/dL)")
+boxplot(d_clean$logcrp,  col = "lightblue", main = "CRP (log10 mg/L)")
+par(mfrow = c(1, 1))
+```
+
+Extreme values are plausible biology (very high CRP occurs with acute inflammation) and are kept; their influence is checked via Cook's distance.
+
+# 7. Descriptives
+
+```{r descriptives}
+cc %>%
+  dplyr::select(-SEQN) %>%
+  pivot_longer(everything(), names_to = "variable") %>%
+  group_by(variable) %>%
+  summarise(mean = mean(value), sd = sd(value), min = min(value),
+            median = median(value), max = max(value)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+  kable()
+
+cor(cc[c("SBP_mean", "LBXTC", "logcrp", "RIDAGEYR")]) %>% round(2)
+
+# crude look: SBP by clinical cholesterol and CRP categories
+cc <- cc %>%
+  mutate(tc_grp  = cut(LBXTC, c(0, 200, 240, 1000),
+                       labels = c("<200", "200-239", ">=240 mg/dL")),
+         crp_grp = cut(10^logcrp, c(0, 1, 3, 1000),
+                       labels = c("<1", "1-3", ">3 mg/L")))
+par(mfrow = c(1, 2))
+boxplot(SBP_mean ~ tc_grp,  data = cc, col = "lightblue", xlab = "", main = "SBP by cholesterol")
+boxplot(SBP_mean ~ crp_grp, data = cc, col = "lightblue", xlab = "", main = "SBP by CRP")
+par(mfrow = c(1, 1))
+```
+
+# 8. Multiple linear regression
+
+Model: $SBP = \beta_0 + \beta_1 \cdot cholesterol + \beta_2 \cdot \log_{10}(CRP) + \beta_3 \cdot age + \varepsilon$
+
+```{r model}
+fit_full <- lm(SBP_mean ~ LBXTC + logcrp + RIDAGEYR, data = cc)
+fit_age  <- lm(SBP_mean ~ RIDAGEYR, data = cc)
+
+summary(fit_full)
+confint(fit_full)
+```
+
+**Global test** (full model versus age-only model; H0: both $\beta$'s are 0):
+
+```{r global-test}
+anova(fit_age, fit_full)
+c(R2_age_only = summary(fit_age)$r.squared, R2_full = summary(fit_full)$r.squared)
+```
+
+**Robust (HC3) standard errors**, because the residual variance is not constant (see assumptions):
+
+```{r robust}
+coeftest(fit_full, vcov = vcovHC(fit_full, type = "HC3"))
+```
+
+## Assumptions
+
+```{r assumptions}
+vif(fit_full)        # multicollinearity: should be well below 5
+bptest(fit_full)     # Breusch-Pagan: small p = unequal variance
+
+par(mfrow = c(2, 2)); plot(fit_full); par(mfrow = c(1, 1))
+
+cd <- cooks.distance(fit_full)
+c(max_cooks_distance = max(cd), n_above_4_over_n = sum(cd > 4 / nrow(cc)))
+```
+
+```{r sens-cook}
+# sensitivity: refit without influential points
+fit_nocook <- lm(SBP_mean ~ LBXTC + logcrp + RIDAGEYR, data = cc[cd <= 4 / nrow(cc), ])
+round(summary(fit_nocook)$coefficients, 4)
+```
+
+# 9. Combined effects (interactions)
+
+```{r interaction}
+# does the cholesterol effect depend on CRP?
+fit_int1 <- lm(SBP_mean ~ LBXTC * logcrp + RIDAGEYR, data = cc)
+coeftest(fit_int1, vcov = vcovHC(fit_int1, type = "HC3"))
+
+# does the cholesterol effect depend on age?
+fit_int2 <- lm(SBP_mean ~ LBXTC * RIDAGEYR + logcrp, data = cc)
+coeftest(fit_int2, vcov = vcovHC(fit_int2, type = "HC3"))
+```
+
+# 10. Sensitivity: z-score and kNN imputation (as in Preprocessing.R)
+
+```{r knn}
+d_z <- d_clean %>%
+  mutate(across(all_of(features_keep), ~ as.numeric(scale(.x))))
+
+set.seed(123)
+d_knn <- VIM::kNN(d_z,
+                  variable = features_keep,
+                  dist_var = c(features_keep, "RIDAGEYR"),   # NOT SEQN and NOT SBP_mean
+                  k = 5, imp_var = FALSE)
+colSums(is.na(d_knn))                                       # all 0
+
+fit_knn <- lm(SBP_mean ~ LBXTC + logcrp + RIDAGEYR, data = d_knn)
+summary(fit_knn)      # coefficients are per 1 SD of the predictor
+confint(fit_knn)
+anova(lm(SBP_mean ~ RIDAGEYR, data = d_knn), fit_knn)
+```
+
+# 11. Visualisation
+
+**Standardized coefficients** (SD change in SBP per SD change in the predictor):
+
+```{r forest, fig.height = 3}
+zdat <- cc %>% dplyr::select(SBP_mean, LBXTC, logcrp, RIDAGEYR) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.x))))
+zfit <- lm(SBP_mean ~ LBXTC + logcrp + RIDAGEYR, data = zdat)
+
+zres <- data.frame(term = names(coef(zfit))[-1], beta = coef(zfit)[-1], confint(zfit)[-1, ])
+colnames(zres)[3:4] <- c("lo", "hi")
+zres$term <- dplyr::recode(zres$term, LBXTC = "Total cholesterol",
+                    logcrp = "CRP (log10)", RIDAGEYR = "Age (confounder)")
+
+ggplot(zres, aes(beta, reorder(term, beta))) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "red") +
+  theme_minimal() +
+  labs(title = "Adjusted associations with mean SBP (men >= 20 y)",
+       x = "Standardized beta (95% CI)", y = NULL)
+```
+
+**Added-variable plots** (association with SBP after removing the effect of all other variables):
+
+```{r avplots, fig.width = 8, fig.height = 3.5}
+par(mfrow = c(1, 2))
+avPlot(fit_full, "LBXTC",  main = "Total cholesterol")
+avPlot(fit_full, "logcrp", main = "CRP (log10)")
+par(mfrow = c(1, 1))
+```
+
+# 12. Conclusion
+
+In our run (men >= 20 years, n = 2418 complete cases):
+
+* Cholesterol and CRP together improve on an age-only model (partial F-test, $p \approx 4 \times 10^{-5}$; $R^2$ goes from 0.058 to 0.066), so we **reject the global null hypothesis**. The improvement is small.
+* **Total cholesterol** is independently and positively associated with SBP: about +0.033 mmHg per mg/dL (95% CI 0.018 to 0.048), i.e. about 3.3 mmHg per 100 mg/dL.
+* **CRP** is not significantly associated with SBP after adjustment (+0.91 mmHg per ten-fold increase, 95% CI -0.45 to 2.28, p = 0.19); the global effect is thus carried by cholesterol.
+* No combined effects: neither cholesterol x CRP (p = 0.51) nor cholesterol x age (p = 0.20) is significant.
+* **Age** is the strongest predictor (about +0.25 mmHg per year). The model explains only about 6.6% of the variance.
+* Robust standard errors and kNN imputation (n = 2462) lead to the same conclusions.
+
+**Limitations:** cross-sectional data (association, not causation); no adjustment for blood-pressure or cholesterol-lowering medication, BMI, diet or physical activity; NHANES survey weights were not used; complete-case analysis (excluded men are somewhat younger); non-constant residual variance and mildly skewed residuals (handled with robust standard errors).
+
+```{r session-info, echo=FALSE}
+sessionInfo()
+```
