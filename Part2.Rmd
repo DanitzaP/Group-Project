@@ -125,7 +125,7 @@ d_clean <- d %>% filter(if_any(all_of(features_keep), ~ !is.na(.x)))
 nrow(d_clean)
 ```
 
-Check the missingness percentages above (in the 20+ sample they were about 7-9%). The primary analysis uses **complete cases**; kNN imputation is a sensitivity analysis (section 10).
+The missingness percentages are shown above. The primary analysis uses **complete cases**; kNN imputation is a sensitivity analysis (section 10).
 
 ```{r complete-cases}
 cc <- d_clean %>%
@@ -206,6 +206,7 @@ c(R2_age_only = summary(fit_age)$r.squared, R2_full = summary(fit_full)$r.square
 
 ```{r robust}
 coeftest(fit_full, vcov = vcovHC(fit_full, type = "HC3"))
+coefci(fit_full, vcov = vcovHC(fit_full, type = "HC3"))   # robust 95% CIs
 ```
 
 ## Assumptions
@@ -280,6 +281,13 @@ ggplot(zres, aes(beta, reorder(term, beta))) +
        x = "Standardized beta (95% CI)", y = NULL)
 ```
 
+**Effects per SD of the predictor in mmHg** (only the predictors are standardized; SBP stays in mmHg):
+
+```{r per-sd}
+fit_perSD <- lm(SBP_mean ~ scale(LBXTC) + scale(logcrp) + RIDAGEYR, data = cc)
+round(cbind(beta = coef(fit_perSD), confint(fit_perSD)), 2)
+```
+
 **Added-variable plots** (association with SBP after removing the effect of all other variables):
 
 ```{r avplots, fig.width = 8, fig.height = 3.5}
@@ -291,18 +299,18 @@ par(mfrow = c(1, 1))
 
 # 12. Conclusion
 
-**Note:** the numbers below came from the earlier analysis of all men >= 20 years. After restricting the sample to men aged 20-39 years, re-knit the document and fill in the new values (marked `[...]`) from the output.
+Confidence intervals and p-values of the coefficients and interactions are HC3-robust; the global F-test is the classical partial F-test.
 
-In our run (men 20-39 years, n = [...] complete cases):
+In our run (men 20-39 years, 657 with an SBP measurement, n = 581 complete cases):
 
-* Cholesterol and CRP together [do / do not] improve on an age-only model (partial F-test, p = [...]; $R^2$ goes from [...] to [...]), so we [reject / do not reject] the global null hypothesis.
-* **Total cholesterol**: [...] mmHg per mg/dL (95% CI [...] to [...]), i.e. about [...] mmHg per 100 mg/dL.
-* **CRP**: [...] mmHg per ten-fold increase (95% CI [...] to [...], p = [...]).
-* Combined effects: cholesterol x CRP (p = [...]) and cholesterol x age (p = [...]).
-* **Age**: [...] mmHg per year. Note that the age range is narrow (20-39 years), so the age effect and its variance are smaller than in the full adult sample. The model explains [...]% of the variance.
-* Robust standard errors and kNN imputation (n = [...]) lead to [the same / different] conclusions.
+* Cholesterol and CRP together improve on an age-only model (partial F-test, p = 0.0015; $R^2$ goes from 0.009 to 0.031), so we **reject the global null hypothesis**. The improvement is small.
+* **Total cholesterol** is independently and positively associated with SBP: +0.032 mmHg per mg/dL (robust 95% CI 0.009 to 0.056; p = 0.0075), i.e. about 1.3 mmHg per 40 mg/dL.
+* **CRP** is positively associated with SBP after adjustment: +2.18 mmHg per ten-fold increase (robust 95% CI 0.22 to 4.14; p = 0.029).
+* No combined effects: neither cholesterol x CRP (p = 0.31) nor cholesterol x age (p = 0.58) is significant.
+* **Age** is not significant in this narrow range (p = 0.13), and standardized effects are 0.115 (cholesterol) and 0.095 (CRP) SD of SBP per SD of the predictor, i.e. 1.25 and 1.04 mmHg per SD. The model explains only about 3% of the variance.
+* kNN imputation (n = 598) gives similar estimates (1.27 mmHg per SD for cholesterol, 1.00 mmHg per SD for CRP).
 
-**Limitations:** cross-sectional data (association, not causation); results apply only to men aged 20-39 years and cannot be generalised to older men or to women; no adjustment for blood-pressure or cholesterol-lowering medication, BMI, diet or physical activity; NHANES survey weights were not used; complete-case analysis (compare the excluded men with the included men in section 5); check residual variance and skewness and, if needed, rely on robust standard errors.
+**Limitations:** cross-sectional data (association, not causation); results apply only to men aged 20-39 years and cannot be generalised to older men or to women; no adjustment for blood-pressure or cholesterol-lowering medication, BMI, diet or physical activity; NHANES survey weights were not used; complete-case analysis (compare the excluded men with the included men in section 5); slightly unequal residual variance (Breusch-Pagan p = 0.036), so robust (HC3) standard errors were also computed.
 
 ```{r session-info, echo=FALSE}
 sessionInfo()
