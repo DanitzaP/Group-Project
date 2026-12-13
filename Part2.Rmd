@@ -44,7 +44,7 @@ Use `/` (or `\\`) in R paths, never a single `\`.
 data_dir  <- "C:/Group Project/Group-Project/data"
 data_file <- "NHANES_20212023_merged_filtered 1.csv"   # check the exact name in your folder
 
-data <- read.csv("NHANES_20212023_merged_filtered 1.csv",fileEncoding ="cp1252")
+data <- read.csv(file.path(data_dir, data_file), fileEncoding = "cp1252")
 dim(data)   # expected: 11933 rows, 486 columns
 ```
 
