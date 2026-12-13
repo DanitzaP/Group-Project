@@ -28,7 +28,7 @@ library(knitr)
 
 # 1. Research question and hypotheses
 
-**Research question:** Are total cholesterol (`LBXTC`) and high-sensitivity C-reactive protein (`LBXHSCRP`, a marker of inflammation) associated with mean systolic blood pressure (SBP) in adult men, after adjusting for age?
+**Research question:** Are total cholesterol (`LBXTC`) and high-sensitivity C-reactive protein (`LBXHSCRP`, a marker of inflammation) associated with mean systolic blood pressure (SBP) in men aged 20 to 39 years, after adjusting for age?
 
 * **Global H0:** $\beta_{cholesterol} = \beta_{CRP} = 0$, given age.
 * **Global H1:** at least one of these two $\beta$'s differs from 0.
@@ -60,14 +60,14 @@ dim(data)   # expected: 11933 rows, 486 columns
 Check that the variables exist, how many men have them and how much is missing:
 
 ```{r check}
-men20 <- data %>% filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20)
+men20_39 <- data %>% filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20, RIDAGEYR <= 39)
 
-c(n_men_20plus        = nrow(men20),
-  with_SBP            = sum(!is.na(rowMeans(men20[c("BPXOSY1", "BPXOSY2", "BPXOSY3")], na.rm = TRUE))),
-  LBXTC_missing_pct   = round(mean(is.na(men20$LBXTC)) * 100, 1),
-  LBXHSCRP_missing_pct = round(mean(is.na(men20$LBXHSCRP)) * 100, 1))
+c(n_men_20_39         = nrow(men20_39),
+  with_SBP            = sum(!is.na(rowMeans(men20_39[c("BPXOSY1", "BPXOSY2", "BPXOSY3")], na.rm = TRUE))),
+  LBXTC_missing_pct   = round(mean(is.na(men20_39$LBXTC)) * 100, 1),
+  LBXHSCRP_missing_pct = round(mean(is.na(men20_39$LBXHSCRP)) * 100, 1))
 
-summary(men20[c("LBXTC", "LBXHSCRP")])
+summary(men20_39[c("LBXTC", "LBXHSCRP")])
 ```
 
 Both variables are available for the large majority of men, so the question is testable.
@@ -86,10 +86,10 @@ d <- data %>%
     SBP_mean = ifelse(is.nan(SBP_mean), NA, SBP_mean),
     logcrp   = log10(LBXHSCRP)
   ) %>%
-  filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20, !is.na(SBP_mean)) %>%
+  filter(RIDSTATR == 2, RIAGENDR == 1, RIDAGEYR >= 20, RIDAGEYR <= 39, !is.na(SBP_mean)) %>%
   dplyr::select(SEQN, SBP_mean, RIDAGEYR, all_of(features))
 
-nrow(d)    # men >= 20 y, examined, with blood pressure (2646)
+nrow(d)    # men 20-39 y, examined, with blood pressure
 sum(data$LBXHSCRP <= 0, na.rm = TRUE)   # must be 0, otherwise log10 gives -Inf
 ```
 
@@ -125,13 +125,13 @@ d_clean <- d %>% filter(if_any(all_of(features_keep), ~ !is.na(.x)))
 nrow(d_clean)
 ```
 
-Missingness is limited (about 7-9%). The primary analysis uses **complete cases**; kNN imputation is a sensitivity analysis (section 10).
+Check the missingness percentages above (in the 20+ sample they were about 7-9%). The primary analysis uses **complete cases**; kNN imputation is a sensitivity analysis (section 10).
 
 ```{r complete-cases}
 cc <- d_clean %>%
   dplyr::select(SEQN, SBP_mean, RIDAGEYR, all_of(features_keep)) %>%
   drop_na()
-nrow(cc)    # complete cases (2418)
+nrow(cc)    # complete cases
 
 excluded <- d %>% filter(!SEQN %in% cc$SEQN)
 c(n_excluded          = nrow(excluded),
@@ -276,7 +276,7 @@ ggplot(zres, aes(beta, reorder(term, beta))) +
   geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") +
   geom_vline(xintercept = 0, linetype = "dashed", colour = "red") +
   theme_minimal() +
-  labs(title = "Adjusted associations with mean SBP (men >= 20 y)",
+  labs(title = "Adjusted associations with mean SBP (men 20-39 y)",
        x = "Standardized beta (95% CI)", y = NULL)
 ```
 
@@ -291,16 +291,18 @@ par(mfrow = c(1, 1))
 
 # 12. Conclusion
 
-In our run (men >= 20 years, n = 2418 complete cases):
+**Note:** the numbers below came from the earlier analysis of all men >= 20 years. After restricting the sample to men aged 20-39 years, re-knit the document and fill in the new values (marked `[...]`) from the output.
 
-* Cholesterol and CRP together improve on an age-only model (partial F-test, $p \approx 4 \times 10^{-5}$; $R^2$ goes from 0.058 to 0.066), so we **reject the global null hypothesis**. The improvement is small.
-* **Total cholesterol** is independently and positively associated with SBP: about +0.033 mmHg per mg/dL (95% CI 0.018 to 0.048), i.e. about 3.3 mmHg per 100 mg/dL.
-* **CRP** is not significantly associated with SBP after adjustment (+0.91 mmHg per ten-fold increase, 95% CI -0.45 to 2.28, p = 0.19); the global effect is thus carried by cholesterol.
-* No combined effects: neither cholesterol x CRP (p = 0.51) nor cholesterol x age (p = 0.20) is significant.
-* **Age** is the strongest predictor (about +0.25 mmHg per year). The model explains only about 6.6% of the variance.
-* Robust standard errors and kNN imputation (n = 2462) lead to the same conclusions.
+In our run (men 20-39 years, n = [...] complete cases):
 
-**Limitations:** cross-sectional data (association, not causation); no adjustment for blood-pressure or cholesterol-lowering medication, BMI, diet or physical activity; NHANES survey weights were not used; complete-case analysis (excluded men are somewhat younger); non-constant residual variance and mildly skewed residuals (handled with robust standard errors).
+* Cholesterol and CRP together [do / do not] improve on an age-only model (partial F-test, p = [...]; $R^2$ goes from [...] to [...]), so we [reject / do not reject] the global null hypothesis.
+* **Total cholesterol**: [...] mmHg per mg/dL (95% CI [...] to [...]), i.e. about [...] mmHg per 100 mg/dL.
+* **CRP**: [...] mmHg per ten-fold increase (95% CI [...] to [...], p = [...]).
+* Combined effects: cholesterol x CRP (p = [...]) and cholesterol x age (p = [...]).
+* **Age**: [...] mmHg per year. Note that the age range is narrow (20-39 years), so the age effect and its variance are smaller than in the full adult sample. The model explains [...]% of the variance.
+* Robust standard errors and kNN imputation (n = [...]) lead to [the same / different] conclusions.
+
+**Limitations:** cross-sectional data (association, not causation); results apply only to men aged 20-39 years and cannot be generalised to older men or to women; no adjustment for blood-pressure or cholesterol-lowering medication, BMI, diet or physical activity; NHANES survey weights were not used; complete-case analysis (compare the excluded men with the included men in section 5); check residual variance and skewness and, if needed, rely on robust standard errors.
 
 ```{r session-info, echo=FALSE}
 sessionInfo()
