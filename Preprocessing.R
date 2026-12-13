@@ -275,12 +275,6 @@ significant_results <- results %>%
 
 significant_results
 
-significant_results <- results %>%
-  filter(FDR < 0.05) %>%
-  arrange(FDR)
-
-significant_results
-
 #3.5 - Visualisation 
 #Volcano plot
 library(ggplot2)
